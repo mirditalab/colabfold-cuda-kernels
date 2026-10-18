@@ -140,5 +140,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(CckFp8Contract, fp8_contract,
                                   .Arg<ffi::AnyBuffer>()
                                   .Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>()
-                                  .Ret<ffi::AnyBuffer>());
+                                  .Ret<ffi::AnyBuffer>(),
+                              {ffi::Traits::kCmdBufferCompatible});
 #endif
