@@ -49,6 +49,10 @@ jobs:
               dnf install -y -q python3.11 python3.11-pip libstdc++-static git
               python3.11 -m pip install -q build
               python3.11 -m build --wheel
+              # per-thread stack (register spills) against its budget, with the toolkit that built it
+              python3.11 -c "import glob, zipfile; zipfile.ZipFile(glob.glob(\"dist/*.whl\")[0]).extractall(\"build/spills\")"
+              PATH=/usr/local/cuda/bin:$PATH python3.11 scripts/check_spills.py \
+                build/spills/colabfold_cuda_kernels/libcolabfold_cuda_kernels.so scripts/spill_budget.txt
               # the container runs as root; hand the outputs back so later steps can rewrite them
               chown -R "$HOST_IDS" dist build
             '

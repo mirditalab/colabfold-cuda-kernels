@@ -1,0 +1,9 @@
+# function arch stack-bytes per thread (spills and call frames), from the CUDA 12.9 CI build of v0.2.2
+# mk_kernel spills at its 255-register cap: around the noinline GEMM tile calls and the row LayerNorm
+mk_kernel sm_80 2208
+mk_kernel sm_86 2208
+mk_kernel sm_89 2208
+mk_kernel sm_90 2128
+mk_kernel sm_100 1840
+mk_kernel sm_120 1856
+_Z19mk_gemm_test_kernelN2mk4GemmE * 288
