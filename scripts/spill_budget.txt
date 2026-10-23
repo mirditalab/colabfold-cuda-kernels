@@ -7,3 +7,5 @@ mk_kernel sm_90 2128
 mk_kernel sm_100 1840
 mk_kernel sm_120 1856
 _Z19mk_gemm_test_kernelN2mk4GemmE * 288
+# the live contraction's Volta MMA built for later cards: only a CCK_LIVE_MMA=70 test runs it there (CUDA 12.8: 112)
+*MmaVoltaTensorOp* sm_[!7]* 128

@@ -1,4 +1,4 @@
-"""ColabFold CUDA kernels for sm_80 and newer."""
+"""ColabFold CUDA kernels for sm_80 and newer; the live contraction from sm_70."""
 
 from pathlib import Path
 
@@ -18,6 +18,7 @@ _LIBRARY = Path(__file__).resolve().parent / "libcolabfold_cuda_kernels.so"
 _TABLE = {
     "diffusion": (80, "MkSample"),
     "fp8_contract": (89, "CckFp8Contract"),
+    "live_contract": (70, "CckLiveContract"),
 }
 
 KERNELS = tuple(_TABLE)

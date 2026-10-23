@@ -38,6 +38,9 @@ set_source_files_properties(${CCK_SOURCES} PROPERTIES LANGUAGE ${CCK_GPU_LANGUAG
 if(NOT ENABLE_HIP)
     # the FP8 triangle contraction through cuBLASLt, CUDA only; host code, so no pass per architecture
     list(APPEND CCK_SOURCES contract/fp8_contract.cpp)
+    # the triangle contraction over a live length (CUTLASS grouped GEMM), CUDA only
+    list(APPEND CCK_SOURCES contract/live_contract.cu)
+    set_source_files_properties(contract/live_contract.cu PROPERTIES LANGUAGE CUDA)
 endif()
 
 add_library(colabfold_cuda_kernels SHARED ${CCK_SOURCES})
@@ -72,6 +75,15 @@ else()
     cck_resolve_cuda_architectures(CCK_CUDA_ARCHS)
     cck_cuda_gencode("${CCK_CUDA_ARCHS}" CCK_GENCODE)
     message(STATUS "cck: CUDA architectures ${CCK_CUDA_ARCHS}")
+    # the live contraction serves the legacy cards too: sm_75, and sm_70 up to CUDA 12, which CUDA 13 dropped
+    set(CCK_LIVE_ARCHS 75 ${CCK_CUDA_ARCHS})
+    if(CUDAToolkit_VERSION VERSION_LESS 13)
+        list(PREPEND CCK_LIVE_ARCHS 70)
+    endif()
+    cck_cuda_gencode("${CCK_LIVE_ARCHS}" CCK_LIVE_GENCODE)
+    set_source_files_properties(diffusion/diffusion.cu PROPERTIES COMPILE_OPTIONS "${CCK_GENCODE}")
+    set_source_files_properties(contract/live_contract.cu PROPERTIES COMPILE_OPTIONS "${CCK_LIVE_GENCODE}")
+    message(STATUS "cck: live contraction architectures ${CCK_LIVE_ARCHS}")
 
     set_target_properties(colabfold_cuda_kernels PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Static)
     # the library links to the C library only (a HIP build that does this segfaults on load into python)
@@ -81,7 +93,7 @@ else()
     target_include_directories(colabfold_cuda_kernels PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(colabfold_cuda_kernels PRIVATE ${CMAKE_DL_LIBS})
     target_compile_options(colabfold_cuda_kernels PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-diag-suppress=177,1556;--threads=0;${CCK_GENCODE}>
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-diag-suppress=177,1556;--threads=0>
     )
 endif()
 

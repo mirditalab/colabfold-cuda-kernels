@@ -20,6 +20,12 @@ def test_fp8_contract_needs_ada():
         cck.symbol("fp8_contract", 86)
 
 
+def test_live_contract_from_volta():
+    assert cck.symbol("live_contract", 70) == "CckLiveContract"
+    with pytest.raises(FileNotFoundError):
+        cck.symbol("live_contract", 61)
+
+
 def test_unknown_kernel():
     with pytest.raises(KeyError):
         cck.library_path("nope", 120)
