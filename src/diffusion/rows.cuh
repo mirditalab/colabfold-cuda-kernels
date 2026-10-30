@@ -299,6 +299,28 @@ __device__ void token_qknorm(Deal& d, int b) {
     row_done(d, 2 * rows);
 }
 
+// SEQROPE: q and k rotated in place by their token's index, rotate-half over each head (the ROPE
+// table's token rows follow its two atom tables: cos then sin, kHeadD / 2 each)
+__device__ void token_rope(Deal& d) {
+    constexpr int kHalf = kHeadD / 2;
+    const int rows = c_kp.S * c_kp.N;
+    const float* tab = c_kp.geo.rope + 2 * size_t(c_kp.as) * kAtomHeadD; // after the padded atom rows
+    for (int r = row_first(d); r < 2 * rows; r += row_step()) {
+        const bool is_k = r >= rows;
+        const int rr = r - (is_k ? rows : 0);
+        bf16* p = c_kp.buf.qkvg + size_t(rr) * kQKVG + (is_k ? kTokC : 0);
+        const float* cs = tab + size_t(rr % c_kp.N) * kHeadD;
+        for (int t = lane_id(); t < kHeads * kHalf; t += kWarp) {
+            const int c0 = t / kHalf * kHeadD + t % kHalf, c1 = c0 + kHalf;
+            const float c = cs[t % kHalf], s = cs[kHalf + t % kHalf];
+            const float x0 = from_bf(p[c0]), x1 = from_bf(p[c1]);
+            p[c0] = bf16(to_bf(x0 * c - x1 * s));
+            p[c1] = bf16(to_bf(x1 * c + x0 * s));
+        }
+    }
+    row_done(d, 2 * rows);
+}
+
 // TX = LN(act): the output norm's scale and offset are folded into WTB and TB_B
 __device__ void token_final_ln(Deal& d) {
     const int rows = c_kp.S * c_kp.N;

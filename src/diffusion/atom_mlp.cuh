@@ -246,10 +246,10 @@ __device__ __forceinline__ void acc_to_a_all(FragA (&a)[kChanT], const Acc (&x)[
     }
 }
 
-// ESM: each 32-channel head gets an RMSNorm and the tiled rotary of its row's atom; channels d and
-// d ± 16 sit in tiles 2h and 2h + 1 at the same lane value
+// ESM: each 32-channel head gets an RMSNorm (SEQROPE: none) and the tiled rotary of its row's atom;
+// channels d and d ± 16 sit in tiles 2h and 2h + 1 at the same lane value
 __device__ __forceinline__ void acc_head_rope(Acc (&x)[kChanT],
-                                              const float* const (&rope)[kRowSlots]) {
+                                              const float* const (&rope)[kRowSlots], bool norm) {
     constexpr int kHalf = kAtomHeadD / 2;
 #pragma unroll
     for (int h = 0; h < kAtomHeads; h++) {
@@ -264,7 +264,7 @@ __device__ __forceinline__ void acc_head_rope(Acc (&x)[kChanT],
 #pragma unroll
         for (int i = 0; i < kAccVals; i++) {
             const int rs = row_slot(i);
-            const float inv = 1.f / sqrtf(ss[rs] / kAtomHeadD + FLT_EPSILON);
+            const float inv = norm ? 1.f / sqrtf(ss[rs] / kAtomHeadD + FLT_EPSILON) : 1.f;
             const float c = rope[rs][acc_col(i)], s = rope[rs][kHalf + acc_col(i)];
             const float a = lo.v[i] * inv, b = hi.v[i] * inv;
             lo.v[i] = a * c - b * s;
@@ -311,8 +311,8 @@ __device__ __forceinline__ void qk_norm(Acc (&o)[kChanT], const float* qkn, int 
         const float *s[kRowSlots], *f[kRowSlots];
         rows_at(s, qkn, scale * kAtomC), rows_at(f, qkn, offset * kAtomC);
         acc_affine(o, o, s, f);
-    } else if (c_kp.flags & ESM) {
-        acc_head_rope(o, rope);
+    } else if (c_kp.flags & (ESM | SEQROPE)) {
+        acc_head_rope(o, rope, c_kp.flags & ESM);
     }
 }
 
@@ -328,11 +328,14 @@ __device__ __noinline__ void atom_proj_item(const AtomW& w, int b, int row0, int
     bf16* tile = atom_rows_tile();
     ring.start();
     const float* am[kRowSlots];
-    const float* rope[kRowSlots];
+    const float *rope[kRowSlots], *rope_k[kRowSlots];
+    // SEQROPE keys rotate by their own table, after the queries' padded rows (ESM: the same one)
+    const size_t k_rows = c_kp.flags & SEQROPE ? size_t(c_kp.as) * kAtomHeadD : 0;
     for (int i = 0; i < kAccVals; i++) {
         const int a = (r0 + acc_row(i)) % A;
         am[row_slot(i)] = atom_mods(w, b, a);
         rope[row_slot(i)] = c_kp.geo.rope + size_t(a) * kAtomHeadD;
+        rope_k[row_slot(i)] = rope[row_slot(i)] + k_rows;
     }
     const bool esm = c_kp.flags & ESM;
 
@@ -389,7 +392,7 @@ __device__ __noinline__ void atom_proj_item(const AtomW& w, int b, int row0, int
     }
     acc_store_bf(o, aqg, 2 * kAtomC, kAtomC);
     proj_columns(o, ak, ring, 2 * kQuarter); // k
-    qk_norm(o, qkn, QKN_K_SCALE, QKN_K_OFFSET, rope);
+    qk_norm(o, qkn, QKN_K_SCALE, QKN_K_OFFSET, rope_k);
     acc_store_bf(o, akv, 2 * kAtomC, 0);
     proj_columns(o, ak, ring, 3 * kQuarter); // v
     acc_store_bf(o, akv, 2 * kAtomC, kAtomC);

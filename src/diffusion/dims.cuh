@@ -54,6 +54,7 @@ enum Flag : uint32_t {
     HEUN = 128,
     ESM = 256,
     REALIGN = 512,
+    SEQROPE = 1024, // helixfold3: rotary q/k by token index and atom slot, no RMSNorm (ROPE tables)
 };
 
 // Inputs in the contract's order (§3.3)

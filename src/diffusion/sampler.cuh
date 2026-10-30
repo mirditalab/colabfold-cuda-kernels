@@ -18,7 +18,7 @@ namespace mk {
 #define MK_KINDS(X)                                                                                \
     X(AUG) X(SC) X(SC_GEMM) X(MODS) X(ATOM_INIT) X(A_ADALN) X(A_QKV) X(A_ATTN) X(A_O) X(A_GLU)      \
     X(A_W2) X(AGG) X(T_ADALN) X(T_QKVG) X(T_ATTN) X(T_O) X(T_GLU) X(T_W2) X(T_OUT) X(DEC_GLUE)     \
-    X(POS) X(QKN)
+    X(POS) X(QKN) X(ROPE)
 // clang-format on
 #define MK_ENUM(name) K_##name,
 enum Kind { MK_KINDS(MK_ENUM) kKinds };
@@ -114,6 +114,10 @@ __device__ void token_block(Run& r, int b) {
     if (c_kp.flags & QKNORM) {
         token_qknorm(d, b);
         d = next(r, K_QKN);
+    }
+    if (c_kp.flags & SEQROPE) {
+        token_rope(d);
+        d = next(r, K_ROPE);
     }
     if (parallel) {
         run_gemms(d, {&g[TG_W2]}); // both residuals read the block input

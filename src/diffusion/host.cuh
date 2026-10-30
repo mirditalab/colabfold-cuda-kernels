@@ -472,9 +472,9 @@ extern "C" const char* mk_timing_names() {
 }
 
 // the input contract's version: 2 has the atom adaLN modulations and pair logits (ENC/DEC_AMODS,
-// ENC/DEC_APL) in f32, not bf16
+// ENC/DEC_APL) in f32, not bf16; 3 adds the SEQROPE flag
 extern "C" int mk_version() {
-    return 2;
+    return 3;
 }
 
 extern "C" int mk_buf_id(const char* name) {
