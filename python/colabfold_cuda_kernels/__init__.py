@@ -22,6 +22,7 @@ _TABLE = {
     "attention": (80, "CckAttention"),
     "msa_transition": (80, "CckMsaTransition"),
     "trimul": (80, "CckTriMulIn"),
+    "tri_attn_in": (80, "CckTriAttnIn"),
 }
 
 KERNELS = tuple(_TABLE)
