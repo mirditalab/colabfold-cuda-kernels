@@ -84,7 +84,9 @@ __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x))
 __device__ __forceinline__ int kvAt(int r, int c) { return r * D + (c ^ (((r >> 1) & 3) << 3)); }
 
 // a row's keys: x past its last unmasked key (0: none), y its first masked one (n: none); one warp a row
+// keys[rows].x: set by attnK<., ., 1> where it left a block with holes to MODE 2; zeroed here, before it
 __global__ void scanK(const bool* __restrict__ kmask, int2* __restrict__ keys, int n, size_t rows) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) keys[rows] = make_int2(0, 0);
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -102,10 +104,29 @@ __global__ void scanK(const bool* __restrict__ kmask, int2* __restrict__ keys, i
   if (lane == 0) keys[row] = make_int2(last, first);
 }
 
-template <bool NB, class OT>
-__global__ void __launch_bounds__(NT, CCK_ATTN_MINB)
-attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
-      const int2* __restrict__ keys, const int* __restrict__ limp, const float* __restrict__ gateBias, OT* __restrict__ out, int n, int heads,
+// the block's batch-head index b and query tile qt. sw > 0: the blocks of one head walk sw row groups across each query
+// tile before the next, so the resident blocks share a bias tile once a head's bias outgrows the L2
+__device__ __forceinline__ void blockAt(size_t rows, int sw, size_t nq, size_t L, size_t& b, size_t& qt) {
+  const size_t perHead = (rows + RR - 1) / RR;
+  if (sw > 0) {
+    const size_t perHeadBlocks = perHead * nq;
+    const size_t r = L % perHeadBlocks, group = r / ((size_t)sw * nq), within = r % ((size_t)sw * nq);
+    const size_t left = perHead - group * sw, gsz = left < (size_t)sw ? left : (size_t)sw;
+    b = (L / perHeadBlocks) * perHead + group * sw + within % gsz;
+    qt = within / gsz;
+  } else {
+    b = L / nq;
+    qt = L % nq;
+  }
+}
+
+// HOLES: some row of the block has a masked key before its last live one, so masked keys are read from kmask in every
+// tile from the first; without, a row's keys are a prefix and only the tile past its last is masked (ColabFold masks
+// padding, at the end: every block). The two are separate branches of the kernel, so the mask's reads cost the common
+// one nothing (in one body their registers spilled the prefix form, 3% at 528 tokens)
+template <bool NB, class OT, bool HOLES>
+__device__ __forceinline__ void attnBody(size_t b, size_t qt, const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
+      int2* __restrict__ keys, const int* __restrict__ limp, const float* __restrict__ gateBias, OT* __restrict__ out, int n, int heads,
       float scale, size_t rows, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw,
       bool trim) {
   extern __shared__ __align__(16) unsigned char smem[];
@@ -115,19 +136,6 @@ attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride,
   auto Bst = [&](int s) { return (half*)(smem + s * STAGE) + RR * 2 * BK * D; };
   const int warp = tr >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t perHead = (rows + RR - 1) / RR;
-  // sw > 0: the blocks of one head walk sw row groups across each query tile before the next, so the resident blocks
-  // share a bias tile once a head's bias outgrows the L2
-  size_t b, qt;
-  if (sw > 0) {
-    const size_t nq = gridDim.x, L = (size_t)blockIdx.y * nq + blockIdx.x, perHeadBlocks = perHead * nq;
-    const size_t r = L % perHeadBlocks, group = r / ((size_t)sw * nq), within = r % ((size_t)sw * nq);
-    const size_t left = perHead - group * sw, gsz = left < (size_t)sw ? left : (size_t)sw;
-    b = (L / perHeadBlocks) * perHead + group * sw + within % gsz;
-    qt = within / gsz;
-  } else {
-    b = blockIdx.y;
-    qt = blockIdx.x;
-  }
   const int h = (int)(b / perHead);
   size_t rl = (b % perHead) * RR + rg;
   const bool live = rl < rows;  // a last block's spare row computes, stores nothing
@@ -261,7 +269,7 @@ attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride,
       }
       // masked keys and keys past this row's last: -inf (f16 0xFC00) in the accumulator, which the MMAs add finite
       // values to; a tile wholly before the first masked key reads no mask
-      const bool edge = (tile + 1) * BK > fm;
+      const bool edge = (tile + 1) * BK > (HOLES ? fm : kn);
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
@@ -269,7 +277,11 @@ attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride,
           if constexpr (NB) { sh[mt][nt][0] = 0u; sh[mt][nt][1] = 0u; }
           if (edge) {
             int jg = tile * BK + nt * 8 + tig * 2;
-            const bool m0 = jg < kn && (noKey || mrow[jg]), m1 = jg + 1 < kn && (noKey || mrow[jg + 1]);
+            bool m0 = jg < kn, m1 = jg + 1 < kn;
+            if constexpr (HOLES) {
+              m0 = m0 && (noKey || mrow[jg]);
+              m1 = m1 && (noKey || mrow[jg + 1]);
+            }
             if (!m0) {
               sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFF0000u) | 0xFC00u;
               sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFF0000u) | 0xFC00u;
@@ -430,21 +442,75 @@ attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride,
   }
 }
 
-template <bool NB, class OT>
-cudaError_t launch(cudaStream_t st, const half* p, const half* bias, int ld, const bool* mask, int2* keys,
-                   const int* lim,
-                   const float* gb, OT* out, int n, int heads, float scale, size_t rows, size_t rs, size_t ps,
-                   size_t ors, size_t ops, bool trim) {
+// MODE 0: either body, as the block's rows need (one launch: a small grid, where a launch costs more than the 3% a
+// second body's code costs); 1: the prefix body, a block with holes left to MODE 2, which does those blocks alone
+template <bool NB, class OT, int MODE>
+__global__ void __launch_bounds__(NT, CCK_ATTN_MINB)
+attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
+      int2* __restrict__ keys, const int* __restrict__ limp, const float* __restrict__ gateBias, OT* __restrict__ out, int n, int heads,
+      float scale, size_t rows, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw,
+      bool trim) {
+  const size_t nq = (n + BQ - 1) / BQ, perHead = (rows + RR - 1) / RR;
+  auto holesAt = [&](size_t b) {
+    const size_t r0 = (b % perHead) * RR, r1 = r0 + 1 < rows ? r0 + 1 : r0;
+    const int2 k0 = keys[r0], k1 = keys[r1];
+    return (k0.x > 0 && k0.y < k0.x) || (k1.x > 0 && k1.y < k1.x);
+  };
+  size_t b, qt;
+  if constexpr (MODE == 2) {
+    // one wave walking every block: those whose rows have holes run; none (MODE 1 left none) and it ends at once
+    if (keys[rows].x == 0) return;
+    const size_t total = nq * perHead * heads;
+    for (size_t L = blockIdx.x; L < total; L += gridDim.x) {
+      blockAt(rows, sw, nq, L, b, qt);
+      if (holesAt(b)) {
+        attnBody<NB, OT, true>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+        __syncthreads();
+      }
+    }
+    return;
+  }
+  blockAt(rows, sw, nq, (size_t)blockIdx.y * gridDim.x + blockIdx.x, b, qt);
+  const bool holes = holesAt(b);
+  if constexpr (MODE == 1) {
+    if (holes && threadIdx.x == 0) keys[rows].x = 1;
+    if (!holes) attnBody<NB, OT, false>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+  } else {
+    if (holes) attnBody<NB, OT, true>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+    else attnBody<NB, OT, false>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+  }
+}
+
+template <bool NB, class OT, int MODE>
+cudaError_t setSmem() {
   static bool attr = false;
   if (!attr) {
-    cudaError_t e = cudaFuncSetAttribute(attnK<NB, OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaError_t e = cudaFuncSetAttribute(attnK<NB, OT, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (e != cudaSuccess) return e;
     attr = true;
   }
+  return cudaSuccess;
+}
+
+template <bool NB, class OT>
+cudaError_t launch(cudaStream_t st, const half* p, const half* bias, int ld, const bool* mask, int2* keys,
+                   const int* lim, const float* gb, OT* out, int n, int heads, float scale, size_t rows, size_t rs,
+                   size_t ps, size_t ors, size_t ops, bool trim) {
   scanK<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(mask, keys, n, rows);
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
-  attnK<NB, OT><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors, ops,
-                                        n >= 3500 ? 4 : 0, trim);
+  const int sw = n >= 3500 ? 4 : 0;
+  cudaError_t e;
+  if (n < 256) {
+    if ((e = setSmem<NB, OT, 0>()) != cudaSuccess) return e;
+    attnK<NB, OT, 0><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
+                                             ops, sw, trim);
+  } else {
+    if ((e = setSmem<NB, OT, 1>()) != cudaSuccess || (e = setSmem<NB, OT, 2>()) != cudaSuccess) return e;
+    attnK<NB, OT, 1><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
+                                             ops, sw, trim);
+    attnK<NB, OT, 2><<<4 * 108, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
+                                             ops, sw, trim);
+  }
   return cudaGetLastError();
 }
 
@@ -477,8 +543,8 @@ ffi::Error attention(cudaStream_t stream, ffi::AnyBuffer p, ffi::AnyBuffer bias,
   const half* pp = reinterpret_cast<const half*>(p.untyped_data());
   const half* bp = nb ? nullptr : reinterpret_cast<const half*>(bias.untyped_data());
   const bool* lp = kmask.typed_data();
-  if (keys->element_count() < 2 * rows)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckAttention: keys workspace [2 batches] s32");
+  if (keys->element_count() < 2 * rows + 2)
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckAttention: keys workspace [2 batches + 2] s32");
   int2* kp = reinterpret_cast<int2*>(keys->typed_data());
   const int* mp = lim.typed_data();
   const float* gp = gate_bias.typed_data();
