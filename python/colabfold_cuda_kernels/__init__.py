@@ -20,6 +20,7 @@ _TABLE = {
     "fp8_contract": (89, "CckFp8Contract"),
     "live_contract": (70, "CckLiveContract"),
     "attention": (80, "CckAttention"),
+    "msa_transition": (80, "CckMsaTransition"),
 }
 
 KERNELS = tuple(_TABLE)
