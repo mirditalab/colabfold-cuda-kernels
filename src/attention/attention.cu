@@ -124,8 +124,10 @@ __device__ __forceinline__ void blockAt(size_t rows, int sw, size_t nq, size_t L
 // tile from the first; without, a row's keys are a prefix and only the tile past its last is masked (ColabFold masks
 // padding, at the end: every block). The two are separate branches of the kernel, so the mask's reads cost the common
 // one nothing (in one body their registers spilled the prefix form, 3% at 528 tokens)
-template <bool NB, class OT, bool HOLES>
-__device__ __forceinline__ void attnBody(size_t b, size_t qt, const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
+// BB: the bias in bf16, unscaled (a small grid's: its conversion would be a launch of its own), turned into the f16
+// log2 domain as its fragments leave ldmatrix. kA, kB: the block's two rows' keys (scanK's int2)
+template <bool NB, class OT, bool HOLES, bool BB = false>
+__device__ __forceinline__ void attnBody(size_t b, size_t qt, int2 kA, int2 kB, const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
       int2* __restrict__ keys, const int* __restrict__ limp, const float* __restrict__ gateBias, OT* __restrict__ out, int n, int heads,
       float scale, size_t rows, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw,
       bool trim) {
@@ -228,9 +230,8 @@ __device__ __forceinline__ void attnBody(size_t b, size_t qt, const half* __rest
   }
   // the row's keys (scanK): kn past its last live key (the tiles it walks), fm its first masked one (the tiles before it
   // read no mask); both rows walk the longer row's tiles, each masking past its own
-  const int2 sc = keys[rl];
-  const size_t rOther = (b % perHead) * RR + (rg ^ 1) < rows ? (b % perHead) * RR + (rg ^ 1) : rl;
-  int kn = sc.x, fm = sc.y, ko = keys[rOther].x;
+  const int2 sc = rg == 0 ? kA : kB;
+  int kn = sc.x, fm = sc.y, ko = (rg == 0 ? kB : kA).x;
   // trim: a row with no key and the queries past lim (the last token any row lets through) give zeros; without it a row
   // with no key (padding) attends over all of them
   const bool noKey = kn == 0, emptyRow = trim && noKey;
@@ -260,6 +261,11 @@ __device__ __forceinline__ void attnBody(size_t b, size_t qt, const half* __rest
           for (int nt = 0; nt < BK / 8; nt += 2) {
             uint32_t r4[4];
             ldsm4(r4, rowp + nt * 8);
+            if constexpr (BB) {
+#pragma unroll
+              for (int k = 0; k < 4; ++k)
+                r4[k] = pack2(__uint_as_float(r4[k] << 16) * LOG2E, __uint_as_float(r4[k] & 0xFFFF0000u) * LOG2E);
+            }
             sh[mt][nt][0] = r4[0];
             sh[mt][nt][1] = r4[1];
             sh[mt][nt + 1][0] = r4[2];
@@ -444,77 +450,118 @@ __device__ __forceinline__ void attnBody(size_t b, size_t qt, const half* __rest
 
 // MODE 0: either body, as the block's rows need (one launch: a small grid, where a launch costs more than the 3% a
 // second body's code costs); 1: the prefix body, a block with holes left to MODE 2, which does those blocks alone
-template <bool NB, class OT, int MODE>
+// MODE 0: either body, as the block's rows need, the rows' keys scanned here (one launch: a small grid, where a launch
+// costs more than the 3% a second body's code costs); 1: the prefix body, a block with holes left to MODE 2, which does
+// those blocks alone (scanK's keys)
+template <bool NB, class OT, int MODE, bool BB = false>
 __global__ void __launch_bounds__(NT, CCK_ATTN_MINB)
 attnK(const half* __restrict__ p, const half* __restrict__ bias, int biasStride, const bool* __restrict__ kmask,
       int2* __restrict__ keys, const int* __restrict__ limp, const float* __restrict__ gateBias, OT* __restrict__ out, int n, int heads,
       float scale, size_t rows, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw,
       bool trim) {
   const size_t nq = (n + BQ - 1) / BQ, perHead = (rows + RR - 1) / RR;
-  auto holesAt = [&](size_t b) {
-    const size_t r0 = (b % perHead) * RR, r1 = r0 + 1 < rows ? r0 + 1 : r0;
-    const int2 k0 = keys[r0], k1 = keys[r1];
-    return (k0.x > 0 && k0.y < k0.x) || (k1.x > 0 && k1.y < k1.x);
-  };
-  size_t b, qt;
+  auto rowsOf = [&](size_t b, size_t& r0, size_t& r1) { r0 = (b % perHead) * RR; r1 = r0 + 1 < rows ? r0 + 1 : r0; };
+  auto holesOf = [](int2 k0, int2 k1) { return (k0.x > 0 && k0.y < k0.x) || (k1.x > 0 && k1.y < k1.x); };
+  size_t b, qt, r0, r1;
   if constexpr (MODE == 2) {
     // one wave walking every block: those whose rows have holes run; none (MODE 1 left none) and it ends at once
     if (keys[rows].x == 0) return;
     const size_t total = nq * perHead * heads;
     for (size_t L = blockIdx.x; L < total; L += gridDim.x) {
       blockAt(rows, sw, nq, L, b, qt);
-      if (holesAt(b)) {
-        attnBody<NB, OT, true>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+      rowsOf(b, r0, r1);
+      const int2 k0 = keys[r0], k1 = keys[r1];
+      if (holesOf(k0, k1)) {
+        attnBody<NB, OT, true>(b, qt, k0, k1, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
         __syncthreads();
       }
     }
     return;
   }
   blockAt(rows, sw, nq, (size_t)blockIdx.y * gridDim.x + blockIdx.x, b, qt);
-  const bool holes = holesAt(b);
+  rowsOf(b, r0, r1);
+  int2 k0, k1;
+  if constexpr (MODE == 0) {
+    // the two rows' masks scanned here: half the block a row (scanK's arithmetic)
+    __shared__ int2 part[NT / 32];
+    const int half_ = NT / 2, t = threadIdx.x % half_;
+    const bool* m = kmask + (threadIdx.x < half_ ? r0 : r1) * (size_t)n;
+    int last = 0, first = n;
+    for (int j = t; j < n; j += half_) {
+      if (m[j]) last = j + 1;
+      else if (j < first) first = j;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      last = max(last, __shfl_xor_sync(~0u, last, o));
+      first = min(first, __shfl_xor_sync(~0u, first, o));
+    }
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = make_int2(last, first);
+    __syncthreads();
+    constexpr int W = NT / 64;  // warps a row
+    k0 = part[0]; k1 = part[W];
+#pragma unroll
+    for (int w = 1; w < W; ++w) {
+      k0 = make_int2(max(k0.x, part[w].x), min(k0.y, part[w].y));
+      k1 = make_int2(max(k1.x, part[W + w].x), min(k1.y, part[W + w].y));
+    }
+  } else {
+    k0 = keys[r0]; k1 = keys[r1];
+  }
+  const bool holes = holesOf(k0, k1);
   if constexpr (MODE == 1) {
     if (holes && threadIdx.x == 0) keys[rows].x = 1;
-    if (!holes) attnBody<NB, OT, false>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+    if (!holes) attnBody<NB, OT, false>(b, qt, k0, k1, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
   } else {
-    if (holes) attnBody<NB, OT, true>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
-    else attnBody<NB, OT, false>(b, qt, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+    if (holes) attnBody<NB, OT, true, BB>(b, qt, k0, k1, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
+    else attnBody<NB, OT, false, BB>(b, qt, k0, k1, p, bias, biasStride, kmask, keys, limp, gateBias, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, trim);
   }
 }
 
-template <bool NB, class OT, int MODE>
+template <bool NB, class OT, int MODE, bool BB = false>
 cudaError_t setSmem() {
   static bool attr = false;
   if (!attr) {
-    cudaError_t e = cudaFuncSetAttribute(attnK<NB, OT, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaError_t e = cudaFuncSetAttribute(attnK<NB, OT, MODE, BB>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (e != cudaSuccess) return e;
     attr = true;
   }
   return cudaSuccess;
 }
 
+// below this many tokens one launch (MODE 0, the bias bf16 as given); from it scanK and MODES 1 and 2
+constexpr int SMALL_N = 256;
+
 template <bool NB, class OT>
-cudaError_t launch(cudaStream_t st, const half* p, const half* bias, int ld, const bool* mask, int2* keys,
-                   const int* lim, const float* gb, OT* out, int n, int heads, float scale, size_t rows, size_t rs,
-                   size_t ps, size_t ors, size_t ops, bool trim) {
-  scanK<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(mask, keys, n, rows);
+cudaError_t launch(cudaStream_t st, const half* p, const half* bias, bool biasBf16, int ld, const bool* mask,
+                   int2* keys, const int* lim, const float* gb, OT* out, int n, int heads, float scale, size_t rows,
+                   size_t rs, size_t ps, size_t ors, size_t ops, bool trim) {
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;
   cudaError_t e;
-  if (n < 256) {
-    if ((e = setSmem<NB, OT, 0>()) != cudaSuccess) return e;
-    attnK<NB, OT, 0><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
-                                             ops, sw, trim);
+  if (n < SMALL_N) {
+    if (biasBf16) {
+      if ((e = setSmem<NB, OT, 0, true>()) != cudaSuccess) return e;
+      attnK<NB, OT, 0, true><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs,
+                                                     ps, ors, ops, sw, trim);
+    } else {
+      if ((e = setSmem<NB, OT, 0>()) != cudaSuccess) return e;
+      attnK<NB, OT, 0><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps,
+                                               ors, ops, sw, trim);
+    }
   } else {
+    if (biasBf16) return cudaErrorInvalidValue;  // (the f16 log2 bias from SMALL_N on: cuda_attn.attention)
+    scanK<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(mask, keys, n, rows);
     if ((e = setSmem<NB, OT, 1>()) != cudaSuccess || (e = setSmem<NB, OT, 2>()) != cudaSuccess) return e;
     attnK<NB, OT, 1><<<grid, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
                                              ops, sw, trim);
-    attnK<NB, OT, 2><<<4 * 108, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps, ors,
-                                             ops, sw, trim);
+    attnK<NB, OT, 2><<<4 * 108, NT, SMEM, st>>>(p, bias, ld, mask, keys, lim, gb, out, n, heads, scale, rows, rs, ps,
+                                                ors, ops, sw, trim);
   }
   return cudaGetLastError();
 }
 
-// p [X, Y, 4, H, 32] f16; bias [H, n, ld] f16 (log2 domain), or [0] for none; kmask [batches, n] bool; gate_bias [H, 32] f32;
+// p [X, Y, 4, H, 32] f16; bias [H, n, ld] f16 (log2 domain) or, below SMALL_N tokens, bf16 (unscaled), or [0] for none; kmask [batches, n] bool; gate_bias [H, 32] f32;
 // out [X, Y, H, 32] bf16 or f16. column: attend along X (batch Y).
 // kmask [batches, n] bool, the keys; lim [1] s32: with trim, the queries from lim on and the rows with no key are zeros (packed_attention's trim)
 ffi::Error attention(cudaStream_t stream, ffi::AnyBuffer p, ffi::AnyBuffer bias, ffi::Buffer<ffi::PRED> kmask,
@@ -534,14 +581,17 @@ ffi::Error attention(cudaStream_t stream, ffi::AnyBuffer p, ffi::AnyBuffer bias,
   if (!nb) {
     auto db = bias.dimensions();
     if (db.size() != 3 || (size_t)db[0] != H || db[1] != n || db[2] < n || db[2] % 8 ||
-        bias.element_type() != ffi::DataType::F16)
-      return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckAttention: bias [H, n, ld] f16, ld a multiple of 8");
+        !(bias.element_type() == ffi::DataType::F16 || (bias.element_type() == ffi::DataType::BF16 && n < SMALL_N)))
+      return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                        "CckAttention: bias [H, n, ld] f16 (log2 domain), or bf16 (unscaled) below 256 tokens; ld a "
+                        "multiple of 8");
     ld = (int)db[2];
   }
   const size_t rs = column ? 4 * W : Y * 4 * W, ps = column ? Y * 4 * W : 4 * W;
   const size_t ors = column ? W : Y * W, ops = column ? Y * W : W;
   const half* pp = reinterpret_cast<const half*>(p.untyped_data());
   const half* bp = nb ? nullptr : reinterpret_cast<const half*>(bias.untyped_data());
+  const bool bbf = !nb && bias.element_type() == ffi::DataType::BF16;
   const bool* lp = kmask.typed_data();
   if (keys->element_count() < 2 * rows + 2)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckAttention: keys workspace [2 batches + 2] s32");
@@ -551,12 +601,12 @@ ffi::Error attention(cudaStream_t stream, ffi::AnyBuffer p, ffi::AnyBuffer bias,
   cudaError_t err;
   if (out->element_type() == ffi::DataType::BF16) {
     auto* op = reinterpret_cast<__nv_bfloat16*>(out->untyped_data());
-    err = nb ? launch<true>(stream, pp, bp, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim)
-             : launch<false>(stream, pp, bp, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim);
+    err = nb ? launch<true>(stream, pp, bp, bbf, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim)
+             : launch<false>(stream, pp, bp, bbf, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim);
   } else if (out->element_type() == ffi::DataType::F16) {
     auto* op = reinterpret_cast<half*>(out->untyped_data());
-    err = nb ? launch<true>(stream, pp, bp, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim)
-             : launch<false>(stream, pp, bp, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim);
+    err = nb ? launch<true>(stream, pp, bp, bbf, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim)
+             : launch<false>(stream, pp, bp, bbf, ld, lp, kp, mp, gp, op, n, (int)H, scale, rows, rs, ps, ors, ops, trim);
   } else {
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckAttention: out bf16 or f16");
   }
