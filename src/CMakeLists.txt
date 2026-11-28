@@ -42,8 +42,8 @@ if(NOT ENABLE_HIP)
     list(APPEND CCK_SOURCES contract/live_contract.cu)
     set_source_files_properties(contract/live_contract.cu PROPERTIES LANGUAGE CUDA)
     # AF2's gated attention read in place from the packed projection, sm_80 on (mma.sync, cp.async)
-    list(APPEND CCK_SOURCES attention/attention.cu attention/msa_transition.cu)
-    set_source_files_properties(attention/attention.cu attention/msa_transition.cu PROPERTIES LANGUAGE CUDA)
+    list(APPEND CCK_SOURCES attention/attention.cu attention/msa_transition.cu triangle/trimul.cu)
+    set_source_files_properties(attention/attention.cu attention/msa_transition.cu triangle/trimul.cu PROPERTIES LANGUAGE CUDA)
 endif()
 
 add_library(colabfold_cuda_kernels SHARED ${CCK_SOURCES})
@@ -89,6 +89,7 @@ else()
     # fast math: exp2f, the row sums' reciprocals and the gate's sigmoid as single approximate instructions
     set_source_files_properties(attention/attention.cu PROPERTIES COMPILE_OPTIONS "${CCK_GENCODE};--use_fast_math")
     set_source_files_properties(attention/msa_transition.cu PROPERTIES COMPILE_OPTIONS "${CCK_GENCODE}")
+    set_source_files_properties(triangle/trimul.cu PROPERTIES COMPILE_OPTIONS "${CCK_GENCODE};--use_fast_math")
     message(STATUS "cck: live contraction architectures ${CCK_LIVE_ARCHS}")
 
     set_target_properties(colabfold_cuda_kernels PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Static)
