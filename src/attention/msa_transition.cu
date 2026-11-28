@@ -143,7 +143,8 @@ __global__ void __launch_bounds__(256) lnK(const __nv_bfloat16* __restrict__ x, 
   *reinterpret_cast<uint4*>(y + row * C + c) = out;
 }
 
-ffi::Error msa_transition(cudaStream_t stream, ffi::AnyBuffer x, ffi::Buffer<ffi::F32> scale,
+// y: LN(x) already made (bf16 [M, 256], the MSA column attention's output projection emits it), or [0] to make it here
+ffi::Error msa_transition(cudaStream_t stream, ffi::AnyBuffer x, ffi::AnyBuffer y, ffi::Buffer<ffi::F32> scale,
                           ffi::Buffer<ffi::F32> offset, ffi::AnyBuffer w1, ffi::AnyBuffer b1, ffi::AnyBuffer w2,
                           ffi::AnyBuffer b2, float eps, ffi::Result<ffi::AnyBuffer> out,
                           ffi::Result<ffi::AnyBuffer> yws, ffi::Result<ffi::AnyBuffer> hws,
@@ -167,8 +168,12 @@ ffi::Error msa_transition(cudaStream_t stream, ffi::AnyBuffer x, ffi::Buffer<ffi
   if (p1 == nullptr || p2 == nullptr)
     return ffi::Error(ffi::ErrorCode::kUnimplemented, "CckMsaTransition: cuBLASLt has no such GEMM here");
   auto* xp = reinterpret_cast<__nv_bfloat16*>(out->untyped_data());
-  auto* yp = reinterpret_cast<__nv_bfloat16*>(yws->untyped_data());
-  lnK<<<(unsigned)((m + 7) / 8), 256, 0, stream>>>(xp, scale.typed_data(), offset.typed_data(), yp, m, eps);
+  const bool given = y.element_count() > 0;
+  if (given && (y.element_count() != m * C || y.element_type() != ffi::DataType::BF16))
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "CckMsaTransition: y [M, 256] bf16");
+  auto* yp = given ? reinterpret_cast<__nv_bfloat16*>(y.untyped_data())
+                   : reinterpret_cast<__nv_bfloat16*>(yws->untyped_data());
+  if (!given) lnK<<<(unsigned)((m + 7) / 8), 256, 0, stream>>>(xp, scale.typed_data(), offset.typed_data(), yp, m, eps);
   const float one = 1.f, zero = 0.f;
   const void* b1p = b1.untyped_data();
   const void* b2p = b2.untyped_data();
@@ -196,6 +201,7 @@ ffi::Error msa_transition(cudaStream_t stream, ffi::AnyBuffer x, ffi::Buffer<ffi
 XLA_FFI_DEFINE_HANDLER_SYMBOL(CckMsaTransition, msa_transition,
                               ffi::Ffi::Bind()
                                   .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Arg<ffi::AnyBuffer>()
                                   .Arg<ffi::AnyBuffer>()
                                   .Arg<ffi::Buffer<ffi::F32>>()
                                   .Arg<ffi::Buffer<ffi::F32>>()
