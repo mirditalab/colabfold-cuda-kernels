@@ -19,6 +19,10 @@ _TABLE = {
     "diffusion": (80, "MkSample"),
     "fp8_contract": (89, "CckFp8Contract"),
     "live_contract": (70, "CckLiveContract"),
+    "attention": (80, "CckAttention"),
+    "msa_transition": (80, "CckMsaTransition"),
+    "trimul": (80, "CckTriMulIn"),
+    "tri_attn_in": (80, "CckTriAttnIn"),
 }
 
 KERNELS = tuple(_TABLE)
